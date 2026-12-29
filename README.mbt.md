@@ -100,7 +100,7 @@ the same transaction, and serialize migration runs.
 
 ```sh
 moon test --target native
-sh scripts/test-postgres.sh
+moon run --target native scripts/test-postgres.mbtx
 ```
 
 The first command runs core, SQLite, and example tests. PostgreSQL tests require

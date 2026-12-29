@@ -1,0 +1,132 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Start a disposable PostgreSQL Docker container, wait until it is ready,
+/// run `moon test --target <target>` with `MIGRATOR_POSTGRES_TEST_PORT` set,
+/// and stop the container on exit.
+///
+/// Usage:
+///   moon run --target native scripts/test-postgres.mbtx [target]
+const USAGE : String = "Usage: moon run --target native scripts/test-postgres.mbtx [target]"
+
+///|
+async fn find_repo_root() -> String {
+  let start = @env.current_dir().unwrap_or(".")
+  for dir = @path.Path(start) {
+    if @fs.exists((dir / @path.Path("moon.mod")).to_string()) {
+      return dir.to_string()
+    }
+    let parent = dir.dirname()
+    if parent == dir {
+      return start
+    }
+    continue parent
+  }
+}
+
+///|
+fn extract_port(address : String) -> String raise {
+  let trimmed = address.trim()
+  guard trimmed.rev_find(":") is Some(colon) else {
+    fail("unexpected `docker port` output: \{trimmed}")
+  }
+  let port = trimmed[colon + 1:].trim().to_owned()
+  guard !port.is_empty() else {
+    fail("missing port in `docker port` output: \{trimmed}")
+  }
+  for c in port {
+    guard c is ('0'..<='9') else {
+      fail("invalid port in `docker port` output: \{trimmed}")
+    }
+  }
+  port
+}
+
+///|
+async fn run_postgres_tests(repo_root : String, target : String) -> Int32 {
+  let start = @process.run(
+    "docker",
+    [
+      "run", "--rm", "-d", "-e", "POSTGRES_PASSWORD=migrator", "-p", "127.0.0.1::5432",
+      "postgres:16-alpine",
+    ],
+    cwd=repo_root,
+    stdout=Collect,
+    stderr=Inherit,
+    accepted_exit_code=code => code == 0,
+  )
+  let container = start.stdout_text().trim().to_owned()
+  guard !container.is_empty() else {
+    fail("docker run did not return a container ID")
+  }
+  defer @async.protect_from_cancel(() => {
+    let _ = @process.run(
+      "docker",
+      ["stop", container],
+      stdout=Discard,
+      stderr=Inherit,
+    ) catch {
+      _ => return
+    }
+  })
+  for attempt = 1; attempt <= 30; attempt = attempt + 1 {
+    let ready = @process.run(
+      "docker",
+      ["exec", container, "pg_isready", "-U", "postgres"],
+      stdout=Discard,
+      stderr=Discard,
+    )
+    if ready.exit_code == 0 {
+      break
+    }
+    if attempt == 30 {
+      @process.run("docker", ["logs", container]) |> ignore
+      fail("PostgreSQL container did not become ready within 30 attempts")
+    }
+    @async.sleep(1000)
+  }
+  let port_result = @process.run(
+    "docker",
+    ["port", container, "5432/tcp"],
+    stdout=Collect,
+    stderr=Inherit,
+    accepted_exit_code=code => code == 0,
+  )
+  let port = extract_port(port_result.stdout_text())
+  let test_result = @process.run(
+    "moon",
+    ["test", "--target", target],
+    cwd=repo_root,
+    extra_env={ "MIGRATOR_POSTGRES_TEST_PORT": port },
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  test_result.exit_code
+}
+
+///|
+fn main {
+  let target = match @env.args()[1:] {
+    [] => "native"
+    ["-h"] | ["--help"] => {
+      println(USAGE)
+      return
+    }
+    [arg] if !arg.has_prefix("-") => arg
+    _ => fail(USAGE)
+  }
+  let repo_root = find_repo_root()
+  let exit_code = run_postgres_tests(repo_root, target)
+  if exit_code != 0 {
+    @env.exit(exit_code)
+  }
+}
