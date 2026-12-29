@@ -47,7 +47,7 @@ jobs:
       - name: test with SQLite and PostgreSQL
         run: |
           ulimit -s 8176
-          sh scripts/test-postgres.sh ${{ matrix.target }}
+          moon run --target native scripts/test-postgres.mbtx ${{ matrix.target }}
 
       - name: package check
         run: moon package --list
